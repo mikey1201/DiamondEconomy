@@ -1,2 +1,11 @@
 /target
+/docs/
 dependency-reduced-pom.xml
+.idea/
+*.iml
+.vscode/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.bak

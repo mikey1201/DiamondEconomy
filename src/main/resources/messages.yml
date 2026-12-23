@@ -1,20 +1,33 @@
 prefix: "&6[&bDiamondEconomy&6] &r"
 
+plugin:
+  version: "&6DiamondEconomy &ev{version} &7(storage: {storage})"
+
 errors:
   no-permission: "&cYou do not have permission to use this command."
   player-only: "&cThis command can only be run by a player."
   invalid-number: "&cInvalid number: {input}"
   player-not-found: "&cPlayer not found."
   insufficient-funds: "&cYou do not have enough funds."
+  target-insufficient-funds: "&c{player} does not have enough funds."
   insufficient-items: "&cYou only have &e{amount} {symbol}&c to deposit."
   inventory-full: "&cYou do not have enough inventory space."
-  positive-number: "&cPlease enter a positive number."
   zero-deposit: "&cYou have no {currency} to deposit."
   fractional-items: "&cYou cannot deposit/withdraw fractional items (e.g. 0.5)."
   pay-yourself: "&cYou cannot pay yourself."
+  pay-offline-disabled: "&cYou cannot pay offline players."
+  pay-target-disabled: "&c{player} is not accepting payments right now."
+  pay-below-min: "&cMinimum payment amount is &e{min}{symbol}&c."
+  pay-above-max: "&cMaximum payment amount is &e{max}{symbol}&c."
+  pay-cooldown: "&cPlease wait &e{seconds}s &cbefore paying again."
+  invalid-page: "&cInvalid page number: {input}"
+  page-out-of-range: "&cPage {page} does not exist (max page: {pages})."
   usage-pay: "&cUsage: /pay <player> <amount>"
   usage-amount: "&cUsage: /{label} <amount|all>"
-  usage-main: "&cUsage: /{label} [reload]"
+  usage-main: "&cUsage: /{label} [reload|migrate mysql]"
+  amount-overflow: "&cThat amount would exceed the maximum supported balance."
+  maintenance-mode: "&eThe economy is temporarily paused for maintenance. Please try again shortly."
+  busy: "&eThe economy is currently busy. Please try again in a moment."
   unknown-error: "&cAn unknown error occurred."
 
 balance:
@@ -24,25 +37,39 @@ balance:
 deposit:
   success: "&aYou have deposited &e{amount} {symbol}&a."
   new-balance: "New balance: &e{amount}{symbol}"
+  custom-items-skipped: "&7(Skipped {count} protected custom item(s).)"
 
 withdraw:
   success: "&aYou have withdrawn &e{amount} {symbol}&a."
+  partial: "&aWithdrew &e{amount} {symbol}&a (inventory full)."
   new-balance: "New balance: &e{amount}{symbol}"
   under-one: "&cYou don't have enough balance to withdraw a whole item (Balance: &e{amount}{symbol}&c)."
 
 pay:
   sent: "&aYou sent &e{amount} {symbol} &ato &e{player}&a."
   received: "&aYou received &e{amount} {symbol} &afrom &e{player}&a."
+  offline-sent: "&aYou sent &e{amount} {symbol} &ato offline player &e{player}&a."
+  offline-received: "&aWhile you were away, you received &e{amount} {symbol} &afrom &e{player}&a."
+
+paytoggle:
+  enabled: "&aYou are now accepting incoming payments."
+  disabled: "&eYou are no longer accepting incoming payments."
+  usage: "&cUsage: /paytoggle [on|off]"
 
 eco:
   give: "&aGave &e{amount} {symbol} &ato &e{player}&a."
   take: "&aTook &e{amount} {symbol} &afrom &e{player}&a."
   set: "&aSet &e{player}'s &abalance to &e{amount} {symbol}."
-  usage: "&cUsage: /eco <give|take|set> <player> <amount>"
-  unknown-action: "&cUnknown action. Use: give, take, or set."
+  usage: "&cUsage: /eco <give|take|set|log> ..."
+  log-usage: "&cUsage: /eco log [player] [page]"
+  unknown-action: "&cUnknown action. Use: give, take, set, or log."
+  log-header: "&6--- Audit Log ({scope}) Page {page}/{pages} ---"
+  log-entry: "&7[#{id} {time}] &e{action} &f{actor} -> {target}: &b{amount}{symbol} &7({before} -> {after})"
+  log-empty: "&eNo audit log entries found."
 
 baltop:
-  header: "&6--- Top Balances ---"
+  header: "&6--- Top Balances (Page {page}/{pages}) ---"
+  total: "&7Total Visible Supply: &e{total}{symbol}"
   empty: "&eThere are no balances to display yet."
   entry: "&e{rank}. &a{player} &f: &b{amount}{symbol}"
 
@@ -52,3 +79,17 @@ toggle:
 
 reload:
   success: "&aConfiguration and messages reloaded."
+  failed: "&cFailed to reload {file}: {reason}. Previous settings remain active — check console for details."
+  storage-restart-warning: "&eStorage configuration changed; please restart the server for storage changes to take effect."
+
+migrate:
+  usage: "&cUsage: /{label} migrate mysql [dryrun|overwrite]"
+  requires-mysql: "&cServer must be running with storage.type: mysql before migrating from SQLite."
+  console-only: "&cLive migration must be run from the server console. Use 'dryrun' to preview safely."
+  players-online: "&cCannot run live migration while {count} player(s) are online. Disconnect all players (and stop other proxy servers) first."
+  in-progress: "&eA migration is already in progress."
+  started: "&eMigrating economy.db into MySQL..."
+  dry-run: "&e[Dry-Run] Would import &a{imported} &eaccounts &7(identical: {skipped}, conflicts: {conflicts})&e, &a{pending} &epending notifications, &a{audit} &eaudit rows &7(source total: {source_total}{symbol})&e. No data written."
+  success: "&aMigration complete! Accounts imported: &e{imported} &7(identical: {skipped}, conflicts: {conflicts})&a, pending: &e{pending}&a, audit: &e{audit}&a &7(imported total: {imported_total}{symbol})&a."
+  conflicts-warning: "&eWarning: &c{conflicts} &eaccount conflict(s) were skipped because MySQL already had differing data. Inspect console logs to review, or re-run with 'overwrite' if intended."
+  failed: "&cMigration failed: {reason}"

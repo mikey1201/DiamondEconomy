@@ -5,145 +5,282 @@ import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Pattern;
 
-import org.bukkit.Bukkit;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.mikey1201.config.ConfigManager;
+
+/**
+ * Checks Modrinth Releases API (falling back to GitHub Releases API) for newer
+ * published versions using Folia-safe async scheduling. Never triggers false
+ * update notices from unreleased development commits on main.
+ */
 public class UpdateChecker {
 
-    private final JavaPlugin plugin;
-    private static final String GITHUB_URL = "https://raw.githubusercontent.com/mikey1201/DiamondEconomy/main/pom.xml";
+    private static final String MODRINTH_VERSIONS_URL = "https://api.modrinth.com/v2/project/diamondeconomy/version";
+    private static final String GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/mikey1201/DiamondEconomy/releases/latest";
+    private static final int MAX_RESPONSE_CHARS = 512 * 1024;
+    private static final Pattern ANSI_PATTERN = Pattern.compile("\u001B\\[[0-9;]*[A-Za-z]");
+    private static final Pattern CONTROL_CHARS = Pattern.compile("[\\p{Cntrl}]");
 
-    public UpdateChecker(JavaPlugin plugin) {
+    private final JavaPlugin plugin;
+    private final ConfigManager configManager;
+    private final SchedulerAdapter scheduler;
+
+    public UpdateChecker(JavaPlugin plugin, ConfigManager configManager, SchedulerAdapter scheduler) {
         this.plugin = plugin;
+        this.configManager = configManager;
+        this.scheduler = scheduler;
     }
 
+    @SuppressWarnings("deprecation")
     public void checkForUpdates() {
-        if (!plugin.getConfig().getBoolean("check-for-updates", true)) {
+        if (!configManager.current().checkForUpdates()) {
+            return;
+        }
+
+        String currentVersion = sanitizeVersion(plugin.getDescription().getVersion());
+        if (currentVersion == null) {
             return;
         }
 
         plugin.getLogger().info("Checking for updates...");
-
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-            try {
-                String content;
-                try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                        openConnection().getInputStream(), StandardCharsets.UTF_8))) {
-                    StringBuilder sb = new StringBuilder();
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        sb.append(line);
-                    }
-                    content = sb.toString();
+        scheduler.runAsync(() -> {
+            String latestVersion = fetchLatestPublishedVersion();
+            if (latestVersion == null) {
+                plugin.getLogger().fine("Could not determine latest published version.");
+                return;
+            }
+            if (!plugin.isEnabled()) {
+                return;
+            }
+            if (compareVersions(currentVersion, latestVersion) < 0) {
+                try {
+                    scheduler.runGlobal(() -> {
+                        if (plugin.isEnabled()) {
+                            plugin.getLogger().warning(
+                                    "A new version of " + plugin.getName() + " is available! (" + latestVersion
+                                            + " — you are on " + currentVersion + ")");
+                        }
+                    });
+                } catch (RuntimeException ignored) {
                 }
-
-                String latestVersion = sanitizeVersion(extractVersion(content));
-                String currentVersion = sanitizeVersion(plugin.getDescription().getVersion());
-
-                if (latestVersion == null || currentVersion == null) {
-                    plugin.getLogger().warning("Could not determine latest version from pom.xml");
-                    return;
+            } else {
+                try {
+                    scheduler.runGlobal(() -> {
+                        if (plugin.isEnabled()) {
+                            plugin.getLogger().info("You are running the latest version!");
+                        }
+                    });
+                } catch (RuntimeException ignored) {
                 }
-
-                if (compareVersions(currentVersion, latestVersion) < 0) {
-                    Bukkit.getScheduler().runTask(plugin, () -> plugin.getLogger().warning(
-                            "A new version of " + plugin.getName() + " is available! (" + latestVersion + ")"));
-                } else {
-                    Bukkit.getScheduler().runTask(plugin, () ->
-                            plugin.getLogger().info("You are running the latest version!"));
-                }
-            } catch (Exception e) {
-                plugin.getLogger().fine("Failed to check for updates: " + e.getMessage());
             }
         });
     }
 
-    private URLConnection openConnection() throws Exception {
-        URLConnection connection = URI.create(GITHUB_URL).toURL().openConnection();
+    private String fetchLatestPublishedVersion() {
+        try {
+            String body = httpGet(MODRINTH_VERSIONS_URL);
+            String v = extractLatestFromModrinthJson(body);
+            if (v != null) {
+                return sanitizeVersion(v);
+            }
+        } catch (Exception e) {
+            plugin.getLogger().fine("Modrinth update check failed: " + e.getMessage());
+        }
+
+        try {
+            String body = httpGet(GITHUB_LATEST_RELEASE_URL);
+            String v = extractLatestFromGitHubReleaseJson(body);
+            if (v != null) {
+                return sanitizeVersion(v);
+            }
+        } catch (Exception e) {
+            plugin.getLogger().fine("GitHub release update check failed: " + e.getMessage());
+        }
+        return null;
+    }
+
+    private String httpGet(String url) throws Exception {
+        URLConnection connection = URI.create(url).toURL().openConnection();
         connection.setConnectTimeout(5000);
         connection.setReadTimeout(5000);
-        return connection;
+        connection.setRequestProperty("User-Agent", "DiamondEconomy-UpdateChecker");
+        try {
+            if (connection instanceof java.net.HttpURLConnection http) {
+                int code = http.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new java.io.IOException("HTTP " + code);
+                }
+            }
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    connection.getInputStream(), StandardCharsets.UTF_8))) {
+                StringBuilder sb = new StringBuilder();
+                char[] buf = new char[4096];
+                int read;
+                while ((read = reader.read(buf)) != -1) {
+                    if (sb.length() + read > MAX_RESPONSE_CHARS) {
+                        throw new java.io.IOException("Update checker response exceeded size cap");
+                    }
+                    sb.append(buf, 0, read);
+                }
+                return sb.toString();
+            }
+        } finally {
+            if (connection instanceof java.net.HttpURLConnection http) {
+                http.disconnect();
+            }
+        }
+    }
+
+    static String extractLatestFromModrinthJson(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            JsonElement root = JsonParser.parseString(json);
+            if (!root.isJsonArray()) {
+                return null;
+            }
+            JsonArray versions = root.getAsJsonArray();
+            String best = null;
+            for (JsonElement elem : versions) {
+                if (!elem.isJsonObject()) {
+                    continue;
+                }
+                JsonObject obj = elem.getAsJsonObject();
+                String versionType = "release";
+                if (obj.has("version_type")) {
+                    JsonElement vt = obj.get("version_type");
+                    if (vt.isJsonPrimitive()) {
+                        versionType = vt.getAsString();
+                    }
+                }
+                if (!"release".equalsIgnoreCase(versionType)) {
+                    continue;
+                }
+                if (obj.has("version_number")) {
+                    JsonElement vn = obj.get("version_number");
+                    if (vn.isJsonPrimitive()) {
+                        String candidate = sanitizeVersion(vn.getAsString());
+                        if (candidate != null && (best == null || compareVersions(best, candidate) < 0)) {
+                            best = candidate;
+                        }
+                    }
+                }
+            }
+            return best;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static String extractLatestFromGitHubReleaseJson(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            JsonElement root = JsonParser.parseString(json);
+            if (!root.isJsonObject()) {
+                return null;
+            }
+            JsonObject obj = root.getAsJsonObject();
+            if (obj.has("tag_name")) {
+                JsonElement tag = obj.get("tag_name");
+                if (tag.isJsonPrimitive()) {
+                    return sanitizeVersion(tag.getAsString());
+                }
+            }
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**
-     * Numeric dotted-version comparison (unlike String.compareTo, which would
-     * consider "1.2.2" newer than "1.10").
-     *
-     * @return negative if {@code a} is older than {@code b}, 0 if equal,
-     *         positive if newer
+     * Semver-aware numeric dotted-version comparison using 64-bit segments.
+     * Pre-release versions (e.g. {@code 2.0.0-rc.1}, {@code 2.0.0-beta}) sort
+     * before the corresponding final release ({@code 2.0.0}).
      */
     static int compareVersions(String a, String b) {
-        String[] partsA = a.split("\\.");
-        String[] partsB = b.split("\\.");
+        String coreA = stripPreRelease(a);
+        String coreB = stripPreRelease(b);
+        String preA = extractPreRelease(a);
+        String preB = extractPreRelease(b);
+
+        String[] partsA = coreA.split("\\.");
+        String[] partsB = coreB.split("\\.");
         int length = Math.max(partsA.length, partsB.length);
         for (int i = 0; i < length; i++) {
-            int va = i < partsA.length ? leadingNumber(partsA[i]) : 0;
-            int vb = i < partsB.length ? leadingNumber(partsB[i]) : 0;
+            long va = i < partsA.length ? leadingNumber(partsA[i]) : 0L;
+            long vb = i < partsB.length ? leadingNumber(partsB[i]) : 0L;
             if (va != vb) {
-                return Integer.compare(va, vb);
+                return Long.compare(va, vb);
             }
         }
-        return 0;
+        // Final release (no pre-release suffix) is newer than a pre-release of the same core version
+        if (preA == null && preB == null) {
+            return 0;
+        }
+        if (preA == null) {
+            return 1;
+        }
+        if (preB == null) {
+            return -1;
+        }
+        return preA.compareToIgnoreCase(preB);
     }
 
-    /** Leading numeric part of a version segment ("10" in "10-beta"), or 0. */
-    private static int leadingNumber(String segment) {
+    private static String stripPreRelease(String version) {
+        int dash = version.indexOf('-');
+        return dash >= 0 ? version.substring(0, dash) : version;
+    }
+
+    private static String extractPreRelease(String version) {
+        int dash = version.indexOf('-');
+        if (dash < 0 || dash + 1 >= version.length()) {
+            return null;
+        }
+        String suffix = version.substring(dash + 1).trim();
+        return suffix.isEmpty() ? null : suffix;
+    }
+
+    private static long leadingNumber(String segment) {
         int end = 0;
         while (end < segment.length() && Character.isDigit(segment.charAt(end))) {
             end++;
         }
         if (end == 0) {
-            return 0;
+            return 0L;
         }
         try {
-            return Integer.parseInt(segment.substring(0, end));
+            return Long.parseLong(segment.substring(0, end));
         } catch (NumberFormatException e) {
-            return 0;
+            return 0L;
         }
     }
 
-    private String extractVersion(String xml) {
-        String artifactId = "<artifactId>DiamondEconomy</artifactId>";
-        int index = xml.indexOf(artifactId);
-
-        if (index == -1) {
-            return extractFirstVersion(xml);
+    static String sanitizeVersion(String version) {
+        if (version == null) {
+            return null;
         }
-
-        String searchArea = xml.substring(index, Math.min(index + 500, xml.length()));
-
-        int start = searchArea.indexOf("<version>");
-        int end = searchArea.indexOf("</version>");
-
-        if (start != -1 && end != -1) {
-            return searchArea.substring(start + 9, end).trim();
-        }
-
-        return null;
-    }
-
-    private String extractFirstVersion(String xml) {
-        String startTag = "<version>";
-        String endTag = "</version>";
-        int start = xml.indexOf(startTag);
-        int end = xml.indexOf(endTag);
-
-        if (start != -1 && end != -1 && end > start) {
-            return xml.substring(start + startTag.length(), end).trim();
-        }
-        return null;
-    }
-
-    private String sanitizeVersion(String version) {
-        if (version == null) return null;
-        version = version.trim();
+        // Strip ANSI escape codes and control chars (\r, \n, \t, etc.) to prevent log injection
+        version = ANSI_PATTERN.matcher(version).replaceAll("");
+        version = CONTROL_CHARS.matcher(version).replaceAll("").trim();
         if (version.startsWith("v") || version.startsWith("V")) {
             version = version.substring(1).trim();
         }
         if (version.endsWith("-SNAPSHOT")) {
             version = version.substring(0, version.length() - 9).trim();
         }
-        return version;
+        if (version.length() > 64) {
+            version = version.substring(0, 64);
+        }
+        return version.isEmpty() ? null : version;
     }
 }

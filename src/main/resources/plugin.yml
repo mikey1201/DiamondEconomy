@@ -3,7 +3,8 @@ version: ${project.version}
 main: com.mikey1201.DiamondEconomy
 api-version: 1.18
 author: mikey1201
-softdepend: [Vault]
+folia-supported: true
+softdepend: [Vault, PlaceholderAPI]
 
 commands:
   # /balance intentionally has no command-level permission: everyone may check
@@ -26,20 +27,22 @@ commands:
     description: Pay another player.
     usage: /<command> <player> <amount>
     permission: diamondeconomy.use
+  paytoggle:
+    description: Toggle whether other players can pay you.
+    usage: /<command> [on|off]
+    permission: diamondeconomy.paytoggle
   baltop:
-    description: View the top balances.
-    usage: /<command> [toggle]
+    description: View the top balances or toggle your visibility.
+    usage: /<command> [page|toggle]
     aliases: [balancetop]
     permission: diamondeconomy.use
   eco:
-    description: Manage the economy.
-    usage: /<command> <give|take|set> <player> <amount>
-    permission: diamondeconomy.admin
+    description: Manage the economy and view transaction logs.
+    usage: /<command> <give|take|set|log> ...
   diamondeconomy:
     description: Main plugin command.
-    usage: /<command> [reload]
+    usage: /<command> [reload|migrate]
     aliases: [de]
-    permission: diamondeconomy.admin
 
 permissions:
   diamondeconomy.use:
@@ -51,9 +54,34 @@ permissions:
   diamondeconomy.toggle:
     description: Allows toggling visibility in /baltop.
     default: true
+  diamondeconomy.paytoggle:
+    description: Allows toggling incoming /pay payments.
+    default: true
+  diamondeconomy.eco.give:
+    description: Allows using /eco give.
+    default: op
+  diamondeconomy.eco.take:
+    description: Allows using /eco take.
+    default: op
+  diamondeconomy.eco.set:
+    description: Allows using /eco set.
+    default: op
+  diamondeconomy.eco.log:
+    description: Allows viewing transaction audit logs via /eco log.
+    default: op
+  diamondeconomy.reload:
+    description: Allows reloading plugin configuration via /de reload.
+    default: op
   diamondeconomy.admin:
-    description: Allows use of all admin commands (eco, reload).
+    description: Allows use of all admin commands (eco, reload, migrate, and basic commands).
     default: op
     children:
       diamondeconomy.use: true
       diamondeconomy.balance.others: true
+      diamondeconomy.toggle: true
+      diamondeconomy.paytoggle: true
+      diamondeconomy.eco.give: true
+      diamondeconomy.eco.take: true
+      diamondeconomy.eco.set: true
+      diamondeconomy.eco.log: true
+      diamondeconomy.reload: true
