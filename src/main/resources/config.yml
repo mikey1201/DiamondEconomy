@@ -1,11 +1,97 @@
-# The material to use as the physical currency item.
+# =============================================================================
+# DiamondEconomy Configuration
+# All new options default to preserving v1.2.2 behavior (zero-surprise upgrade)
+# =============================================================================
+
+# The material to use as the physical currency item (1 item = 1 currency unit).
 # Supports any valid Bukkit Material name (e.g., DIAMOND, EMERALD, AMETHYST_SHARD)
 currency-item: DIAMOND
 
-# The symbol to use for text displays.
+# The symbol to use for text displays and Vault currency formatting.
 currency-symbol: "⬧"
 
-# Check for new versions on startup? (Connects to GitHub)
+# Protect custom server items (crate keys, RPG items, etc.) from being
+# accidentally deposited when they share the currency material.
+# Note: Counting and removal share the exact same item matcher, and any item
+# with non-vanilla components or container contents is rejected by default.
+custom-item-protection:
+  enabled: true
+  ignore-lore: true
+  ignore-enchants: true
+  ignore-custom-model-data: true
+  ignore-persistent-data: true
+  # Keep false to allow anvil-renamed vanilla diamonds (matches v1.2.2 behavior).
+  # Set true if you want anvil-renamed diamonds to be ignored too.
+  ignore-display-name: false
+
+# Payment (/pay) settings
+pay:
+  # Allow paying players who are offline (must have joined the server previously).
+  allow-offline: true
+  # Minimum payment amount (in currency units).
+  min-amount: 0.01
+  # Maximum payment amount (0 = unlimited).
+  max-amount: 0
+  # Optional cooldown in seconds between /pay commands per player (0 = disabled).
+  # Players with diamondeconomy.admin bypass this cooldown.
+  cooldown-seconds: 0
+
+# Leaderboard (/baltop) settings
+baltop:
+  page-size: 10
+  # How many seconds to cache leaderboard pages & total circulation.
+  cache-seconds: 15
+  # Display total economy circulation in /baltop.
+  show-total-circulation: true
+  # Exclude Vault non-player accounts (e.g., Towny towns/nations) from /baltop.
+  exclude-non-player-accounts: false
+  # Exclude accounts with 0.00 balance from /baltop.
+  exclude-zero-balances: false
+
+# Messaging settings
+messages:
+  # Prepend the 'prefix' from messages.yml to standalone plugin messages?
+  # Defaults to false so existing servers' chat formatting does not change unexpectedly.
+  use-prefix: false
+
+# Balance read cache (short TTL for fast scoreboards/PlaceholderAPI/shops).
+# All debits and transfers ALWAYS validate atomically in the database.
+cache:
+  balance-ttl-ms: 2000
+
+# Transaction audit log (/eco log)
+audit-log:
+  enabled: true
+  # Automatically prune audit entries older than this many days (0 = never prune).
+  retention-days: 30
+  # Also log third-party Vault deposits/withdrawals (shops, Towny, etc.).
+  log-vault-transactions: true
+  # How often (in minutes) background pruning runs.
+  prune-interval-minutes: 60
+
+# Database storage backend
+# Changing storage type requires a full server restart.
+# To migrate an existing SQLite economy.db into MySQL:
+#   1. Stop all servers sharing the database and back up economy.db.
+#   2. Set storage.type: mysql and start one server with no players online.
+#   3. Run /de migrate mysql dryrun from console to preview, then /de migrate mysql.
+storage:
+  # Supported: sqlite (default, zero-config) or mysql (MySQL / MariaDB for proxy networks)
+  type: sqlite
+  mysql:
+    host: localhost
+    port: 3306
+    database: diamondeconomy
+    username: root
+    password: ""
+    table-prefix: "de_"
+    # TLS mode: disable (default), trust (encrypt without CA check), verify-ca, or verify-full.
+    # (Legacy boolean 'use-ssl: true' is still accepted and maps to 'trust'.)
+    ssl-mode: disable
+    pool-size: 10
+    connection-timeout-ms: 5000
+
+# Check for new versions on startup? (Connects to Modrinth / GitHub Releases)
 check-for-updates: true
 
 # Send anonymous server stats to bStats for plugin improvements?

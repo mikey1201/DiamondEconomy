@@ -7,8 +7,21 @@ on:
 
 jobs:
   build-and-test:
-    name: Build, Test, Verify Java 17 Bytecode (Java 21)
+    name: Build, Test (SQLite + MariaDB), Verify Shaded JAR
     runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: testpassword
+          MARIADB_DATABASE: diamondeconomy_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,31 +33,93 @@ jobs:
           java-version: 21
           cache: maven
 
-      # MockBukkit ships Java 21 bytecode, so the test suite needs a Java 21
-      # toolchain. The plugin itself still compiles to Java 17 bytecode
-      # (maven.compiler.release=17), which the assertion below proves on
-      # every build. A Java 17 compile job is not possible here: the
-      # paper-api dependency itself is Java 21 bytecode, which a JDK 17
-      # compiler cannot even read.
-      - name: Build and test
+      - name: Build and test (SQLite + MariaDB)
+        env:
+          DE_TEST_MYSQL_HOST: 127.0.0.1
+          DE_TEST_MYSQL_PORT: 3306
+          DE_TEST_MYSQL_DB: diamondeconomy_test
+          DE_TEST_MYSQL_USER: root
+          DE_TEST_MYSQL_PASS: testpassword
         run: mvn -B clean verify
 
-      - name: Assert Java 17 bytecode (class file major version 61)
+      - name: Verify zero skipped tests, Java 17 bytecode, SPI providers, and plugin.yml
         run: |
           python3 - <<'PYEOF'
-          import pathlib, struct, sys
-          bad = []
-          count = 0
-          for f in pathlib.Path('target/classes').rglob('*.class'):
-              count += 1
-              major = struct.unpack('>H', f.read_bytes()[6:8])[0]
-              if major != 61:
-                  bad.append((str(f), major))
-          if bad:
-              for f, m in bad:
-                  print(f'FAIL: {f} is class file major version {m}, expected 61 (Java 17)')
-              sys.exit(1)
-          print(f'OK: all {count} compiled classes are Java 17 bytecode (major version 61)')
+          import pathlib, re, struct, sys, xml.etree.ElementTree as ET, zipfile
+
+          # 1. Assert 0 skipped tests (catches silent MariaDB skips)
+          reports = list(pathlib.Path('target/surefire-reports').glob('TEST-*.xml'))
+          if not reports:
+              sys.exit('FAIL: no Surefire XML reports found')
+          total_tests = 0
+          total_skipped = 0
+          for rep in reports:
+              root = ET.parse(rep).getroot()
+              total_tests += int(root.attrib.get('tests', '0'))
+              total_skipped += int(root.attrib.get('skipped', '0'))
+          if total_skipped != 0:
+              sys.exit(f'FAIL: {total_skipped} test(s) were skipped (expected 0)')
+          print(f'OK: {total_tests} tests executed with 0 skipped')
+
+          # 2. Extract expected version from pom.xml
+          pom_root = ET.parse('pom.xml').getroot()
+          ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+          pom_version = pom_root.findtext('m:version', namespaces=ns)
+          jar_path = pathlib.Path(f'target/DiamondEconomy-{pom_version}.jar')
+          if not jar_path.exists():
+              sys.exit(f'FAIL: expected shaded JAR not found at {jar_path}')
+
+          # 3. Inspect final shaded JAR: bytecode <= 61, plugin classes == 61, SPI entries, plugin.yml, LICENSE.txt
+          with zipfile.ZipFile(jar_path, 'r') as zf:
+              names = set(zf.namelist())
+              if 'LICENSE.txt' not in names:
+                  sys.exit('FAIL: LICENSE.txt missing from shaded JAR')
+
+              plugin_yml = zf.read('plugin.yml').decode('utf-8')
+              m = re.search(r'^version:\s*(.+)$', plugin_yml, re.MULTILINE)
+              if not m or m.group(1).strip() != pom_version:
+                  sys.exit(f'FAIL: plugin.yml version mismatch (expected {pom_version})')
+
+              bad_bytecode = []
+              plugin_classes = 0
+              total_classes = 0
+              for name in names:
+                  if not name.endswith('.class'):
+                      continue
+                  total_classes += 1
+                  major = struct.unpack('>H', zf.read(name)[6:8])[0]
+                  if name.startswith('com/mikey1201/') and not name.startswith('com/mikey1201/diamondeconomy/libs/'):
+                      plugin_classes += 1
+                      if major != 61:
+                          bad_bytecode.append((name, major))
+                  elif major > 61:
+                      bad_bytecode.append((name, major))
+              if bad_bytecode:
+                  for cls, maj in bad_bytecode[:20]:
+                      print(f'FAIL: {cls} has class file major version {maj} (> 61 / Java 17)')
+                  sys.exit(1)
+
+              # Verify every relocated META-INF/services provider resolves inside the JAR
+              spi_checked = 0
+              missing_spi = []
+              for name in names:
+                  if name.startswith('META-INF/services/') and not name.endswith('/'):
+                      for line in zf.read(name).decode('utf-8').splitlines():
+                          line = line.split('#', 1)[0].strip()
+                          if not line:
+                              continue
+                          spi_checked += 1
+                          cls_entry = line.replace('.', '/') + '.class'
+                          if cls_entry not in names:
+                              missing_spi.append((name, line))
+              if missing_spi:
+                  for svc, impl in missing_spi[:20]:
+                      print(f'FAIL: SPI {svc} references missing class {impl}')
+                  sys.exit(1)
+
+              print(f'OK: {jar_path.name} verified ({plugin_classes} plugin classes == J17, '
+                    f'{total_classes} total classes <= J17, {spi_checked} SPI providers resolved, '
+                    f'plugin.yml version={pom_version}, LICENSE.txt included)')
           PYEOF
 
       - name: Upload plugin jar

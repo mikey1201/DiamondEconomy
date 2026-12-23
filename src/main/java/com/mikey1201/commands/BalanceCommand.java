@@ -1,76 +1,101 @@
 package com.mikey1201.commands;
 
-import org.bukkit.Bukkit;
-import org.bukkit.OfflinePlayer;
+import java.util.UUID;
+import java.util.logging.Logger;
+
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
 import com.mikey1201.managers.DatabaseException;
-import com.mikey1201.managers.DatabaseManager;
 import com.mikey1201.managers.MessageManager;
-import com.mikey1201.providers.EconomyProvider;
+import com.mikey1201.services.EconomyService;
+import com.mikey1201.utils.MoneyMath;
 import com.mikey1201.utils.PlayerUtils;
+import com.mikey1201.utils.PlayerUtils.CapturedTarget;
+import com.mikey1201.utils.PlayerUtils.ResolvedAccount;
+import com.mikey1201.utils.SchedulerAdapter;
 
 public class BalanceCommand implements CommandExecutor {
 
-    private final EconomyProvider economy;
+    private final EconomyService economyService;
     private final MessageManager messages;
-    private final DatabaseManager database;
+    private final SchedulerAdapter scheduler;
+    private final Logger logger;
 
-    public BalanceCommand(EconomyProvider economy, MessageManager messages, DatabaseManager database) {
-        this.economy = economy;
+    public BalanceCommand(
+            EconomyService economyService,
+            MessageManager messages,
+            SchedulerAdapter scheduler,
+            Logger logger
+    ) {
+        this.economyService = economyService;
         this.messages = messages;
-        this.database = database;
+        this.scheduler = scheduler;
+        this.logger = logger;
     }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        OfflinePlayer target;
+        final UUID senderPlayerUuid = (sender instanceof Player p) ? p.getUniqueId() : null;
 
         if (args.length == 0) {
-            if (!(sender instanceof Player)) {
-                sender.sendMessage(messages.get("errors.player-only"));
+            if (!(sender instanceof Player player)) {
+                messages.send(sender, "errors.player-only");
                 return true;
             }
-            target = (Player) sender;
-        } else {
-            // Documented permission for checking other players' balances
-            // (ops inherit it via the admin permission's children).
-            if (!sender.hasPermission("diamondeconomy.balance.others")) {
-                sender.sendMessage(messages.get("errors.no-permission"));
-                return true;
+            UUID selfUuid = player.getUniqueId();
+            String selfName = player.getName();
+            if (!scheduler.submitDbTaskForSender(sender, () -> {
+                try {
+                    long balanceCents = economyService.getBalanceCents(selfUuid);
+                    String formatted = MoneyMath.format(balanceCents);
+                    scheduler.sendOnSenderThread(sender,
+                            () -> messages.send(sender, "balance.self", "{amount}", formatted));
+                } catch (DatabaseException e) {
+                    logger.warning("DiamondEconomy: /balance failed for " + selfName + ": " + e.getMessage());
+                    scheduler.sendOnSenderThread(sender, () -> messages.send(sender, "errors.unknown-error"));
+                }
+            })) {
+                messages.send(sender, "errors.busy");
             }
-            target = PlayerUtils.getOfflinePlayer(args[0], database);
-            if (target == null) {
-                sender.sendMessage(messages.get("errors.player-not-found"));
-                return true;
-            }
-        }
-
-        double balance;
-        String storedName;
-        try {
-            balance = economy.getBalance(target);
-            storedName = database.getName(target.getUniqueId());
-        } catch (DatabaseException e) {
-            Bukkit.getLogger().warning("DiamondEconomy: /balance failed for " + target.getName() + ": " + e.getMessage());
-            sender.sendMessage(messages.get("errors.unknown-error"));
             return true;
         }
-        String formattedBalance = economy.format(balance);
-        // Prefer the stored economy name: OfflinePlayer.getName() is null (or
-        // synthetic) for accounts that only exist in the database.
-        String playerName = storedName != null ? storedName
-                : (target.getName() != null ? target.getName() : "Unknown");
 
-        if (sender.equals(target)) {
-            sender.sendMessage(messages.get("balance.self", "{amount}", formattedBalance));
-        } else {
-            sender.sendMessage(messages.get("balance.other", "{player}", playerName, "{amount}", formattedBalance));
+        if (!sender.hasPermission("diamondeconomy.balance.others")) {
+            messages.send(sender, "errors.no-permission");
+            return true;
         }
 
+        String targetInput = args[0];
+        CapturedTarget captured = PlayerUtils.captureOnServerThread(targetInput, null);
+
+        if (!scheduler.submitDbTaskForSender(sender, () -> {
+            try {
+                ResolvedAccount resolved = PlayerUtils.resolveAsync(targetInput, captured, economyService);
+                if (resolved == null) {
+                    scheduler.sendOnSenderThread(sender, () -> messages.send(sender, "errors.player-not-found"));
+                    return;
+                }
+                long balanceCents = economyService.getBalanceCents(resolved.uuid());
+                String formatted = MoneyMath.format(balanceCents);
+                boolean isSelf = senderPlayerUuid != null && senderPlayerUuid.equals(resolved.uuid());
+                String displayName = resolved.displayName();
+                scheduler.sendOnSenderThread(sender, () -> {
+                    if (isSelf) {
+                        messages.send(sender, "balance.self", "{amount}", formatted);
+                    } else {
+                        messages.send(sender, "balance.other", "{player}", displayName, "{amount}", formatted);
+                    }
+                });
+            } catch (DatabaseException e) {
+                logger.warning("DiamondEconomy: /balance failed for " + targetInput + ": " + e.getMessage());
+                scheduler.sendOnSenderThread(sender, () -> messages.send(sender, "errors.unknown-error"));
+            }
+        })) {
+            messages.send(sender, "errors.busy");
+        }
         return true;
     }
 }

@@ -1,105 +1,133 @@
 package com.mikey1201.commands;
 
-import java.util.List;
+import java.util.UUID;
+import java.util.logging.Logger;
 
-import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
+import com.mikey1201.config.ConfigManager;
+import com.mikey1201.config.EconomyConfig;
 import com.mikey1201.managers.DatabaseException;
-import com.mikey1201.managers.DatabaseManager;
-import com.mikey1201.managers.DatabaseManager.BalanceEntry;
-import com.mikey1201.managers.HiddenPlayersManager;
 import com.mikey1201.managers.MessageManager;
-import com.mikey1201.providers.EconomyProvider;
+import com.mikey1201.services.EconomyService;
+import com.mikey1201.storage.StorageProvider.BalanceEntry;
+import com.mikey1201.storage.StorageProvider.BaltopPage;
+import com.mikey1201.utils.InputUtils;
+import com.mikey1201.utils.MoneyMath;
+import com.mikey1201.utils.SchedulerAdapter;
 
 public class BaltopCommand implements CommandExecutor {
 
-    private final DatabaseManager database;
-    private final EconomyProvider economy;
+    private final EconomyService economyService;
+    private final ConfigManager configManager;
     private final MessageManager messages;
-    private final HiddenPlayersManager hiddenPlayersManager;
+    private final SchedulerAdapter scheduler;
+    private final Logger logger;
 
-    public BaltopCommand(DatabaseManager database, EconomyProvider economy, MessageManager messages, HiddenPlayersManager hiddenPlayersManager) {
-        this.database = database;
-        this.economy = economy;
+    public BaltopCommand(
+            EconomyService economyService,
+            ConfigManager configManager,
+            MessageManager messages,
+            SchedulerAdapter scheduler,
+            Logger logger
+    ) {
+        this.economyService = economyService;
+        this.configManager = configManager;
         this.messages = messages;
-        this.hiddenPlayersManager = hiddenPlayersManager;
+        this.scheduler = scheduler;
+        this.logger = logger;
     }
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-        
         if (args.length > 0 && args[0].equalsIgnoreCase("toggle")) {
             if (!sender.hasPermission("diamondeconomy.toggle")) {
-                sender.sendMessage(messages.get("errors.no-permission"));
+                messages.send(sender, "errors.no-permission");
                 return true;
             }
-            if (!(sender instanceof Player)) {
-                sender.sendMessage(messages.get("errors.player-only"));
+            if (!(sender instanceof Player player)) {
+                messages.send(sender, "errors.player-only");
                 return true;
             }
 
-            Player player = (Player) sender;
-            boolean isNowHidden = hiddenPlayersManager.toggle(player.getUniqueId());
-            
-            if (isNowHidden) {
-                player.sendMessage(messages.get("toggle.hidden"));
-            } else {
-                player.sendMessage(messages.get("toggle.visible"));
+            UUID uuid = player.getUniqueId();
+            String name = player.getName();
+            if (!scheduler.submitMutationTaskForSender(player, () -> {
+                try {
+                    boolean isNowHidden = economyService.toggleHidden(uuid, name);
+                    scheduler.sendOnSenderThread(player,
+                            () -> messages.send(player, isNowHidden ? "toggle.hidden" : "toggle.visible"));
+                } catch (EconomyService.MaintenanceModeException e) {
+                    scheduler.sendOnSenderThread(player, () -> messages.send(player, "errors.maintenance-mode"));
+                } catch (DatabaseException e) {
+                    logger.warning("DiamondEconomy: /baltop toggle failed for " + name + ": " + e.getMessage());
+                    scheduler.sendOnSenderThread(player, () -> messages.send(player, "errors.unknown-error"));
+                }
+            })) {
+                messages.send(player, "errors.busy");
             }
             return true;
         }
 
-        // Uses getTopBalancesWithNames to get stored names from the database
-        // so non-player accounts (e.g., Towny towns/nations) display correctly.
-        List<BalanceEntry> potentialBalances;
-        try {
-            potentialBalances = database.getTopBalancesWithNames(15);
-        } catch (DatabaseException e) {
-            Bukkit.getLogger().warning("DiamondEconomy: /baltop failed: " + e.getMessage());
-            sender.sendMessage(messages.get("errors.unknown-error"));
-            return true;
+        int requestedPage = 1;
+        if (args.length > 0) {
+            try {
+                requestedPage = InputUtils.parsePageNumber(args[0]);
+            } catch (IllegalArgumentException e) {
+                messages.send(sender, "errors.invalid-page", "{input}", args[0]);
+                return true;
+            }
         }
 
-        if (potentialBalances.isEmpty()) {
-            sender.sendMessage(messages.get("baltop.empty"));
-            return true;
-        }
+        final int page = requestedPage;
+        final EconomyConfig cfg = configManager.current();
 
-        sender.sendMessage(messages.get("baltop.header"));
-        
-        int count = 0;
-        for (BalanceEntry entry : potentialBalances) {
-            if (count >= 10) break;
-
-            if (hiddenPlayersManager.isHidden(entry.uuid())) {
-                continue;
+        if (!scheduler.submitDbTaskForSender(sender, () -> {
+            BaltopPage pageData;
+            try {
+                pageData = economyService.getTopBalances(page, cfg);
+            } catch (DatabaseException e) {
+                logger.warning("DiamondEconomy: /baltop failed: " + e.getMessage());
+                scheduler.sendOnSenderThread(sender, () -> messages.send(sender, "errors.unknown-error"));
+                return;
             }
 
-            // Use the stored name from the database instead of relying on
-            // OfflinePlayer.getName(), which returns null for non-player
-            // accounts like Towny towns/nations.
-            String playerName = entry.name();
-            if (playerName == null || playerName.isEmpty()) {
-                playerName = "Unknown";
-            }
+            scheduler.sendOnSenderThread(sender, () -> {
+                if (pageData.totalAccounts() == 0) {
+                    messages.send(sender, "baltop.empty");
+                    return;
+                }
+                if (pageData.entries().isEmpty()) {
+                    messages.send(sender, "errors.page-out-of-range",
+                            "{page}", String.valueOf(pageData.page()),
+                            "{pages}", String.valueOf(pageData.totalPages()));
+                    return;
+                }
 
-            String formattedBalance = economy.format(entry.balance());
-            
-            sender.sendMessage(messages.get("baltop.entry", 
-                "{rank}", String.valueOf(count + 1), 
-                "{player}", playerName,
-                "{amount}", formattedBalance
-            ));
-            
-            count++;
-        }
-        
-        if (count == 0) {
-             sender.sendMessage(messages.get("baltop.empty"));
+                messages.send(sender, "baltop.header",
+                        "{page}", String.valueOf(pageData.page()),
+                        "{pages}", String.valueOf(pageData.totalPages()));
+
+                if (cfg.baltop().showTotalCirculation()) {
+                    messages.send(sender, "baltop.total",
+                            "{total}", MoneyMath.formatCommas(pageData.totalCirculationCents()));
+                }
+
+                int startRank = (pageData.page() - 1) * cfg.baltop().pageSize() + 1;
+                for (int i = 0; i < pageData.entries().size(); i++) {
+                    BalanceEntry entry = pageData.entries().get(i);
+                    String playerName = (entry.name() != null && !entry.name().isEmpty()) ? entry.name() : "Unknown";
+                    messages.send(sender, "baltop.entry",
+                            "{rank}", String.valueOf(startRank + i),
+                            "{player}", playerName,
+                            "{amount}", MoneyMath.format(entry.balanceCents()));
+                }
+            });
+        })) {
+            messages.send(sender, "errors.busy");
         }
 
         return true;

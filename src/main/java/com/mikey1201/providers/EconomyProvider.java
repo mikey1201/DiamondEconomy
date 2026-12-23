@@ -3,48 +3,87 @@ package com.mikey1201.providers;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 
+import com.mikey1201.config.ConfigManager;
 import com.mikey1201.managers.DatabaseException;
-import com.mikey1201.managers.DatabaseManager;
+import com.mikey1201.services.EconomyService;
+import com.mikey1201.storage.StorageProvider;
+import com.mikey1201.storage.StorageProvider.AccountRecord;
+import com.mikey1201.storage.StorageProvider.AuditSpec;
+import com.mikey1201.storage.StorageProvider.MutationResult;
+import com.mikey1201.utils.MoneyMath;
+import com.mikey1201.utils.PlayerUtils;
 
 import net.milkbowl.vault.economy.AbstractEconomy;
 import net.milkbowl.vault.economy.EconomyResponse;
 
+/**
+ * Vault {@link net.milkbowl.vault.economy.Economy} provider backed by
+ * {@link EconomyService}.
+ *
+ * Uses exact integer-cent arithmetic, exact player-name lookup (never Bukkit
+ * prefix matching), strict identifier length validation (<= 64 chars; never
+ * silently truncates financial identifiers), live config currency symbol, full
+ * Towny / non-player String-API support, and graceful DatabaseException containment.
+ */
 public class EconomyProvider extends AbstractEconomy {
 
-    private final DatabaseManager database;
+    private final EconomyService service;
+    private final ConfigManager configManager;
 
-    public EconomyProvider(DatabaseManager database) {
-        this.database = database;
+    public EconomyProvider(EconomyService service, ConfigManager configManager) {
+        this.service = service;
+        this.configManager = configManager;
     }
 
-    private OfflinePlayer getRobustOfflinePlayer(String playerName) {
-        Player onlinePlayer = Bukkit.getPlayer(playerName);
-        if (onlinePlayer != null) {
-            return onlinePlayer;
-        }
-
-        UUID uuid = database.getUUID(playerName);
-        if (uuid != null) {
-            return Bukkit.getOfflinePlayer(uuid);
-        }
-
-        return null;
+    public EconomyService service() {
+        return service;
     }
 
+    private UUID resolveExistingUuid(String playerName) {
+        if (!EconomyService.isValidAccountName(playerName)) {
+            return null;
+        }
+        Player online = Bukkit.getPlayerExact(playerName);
+        if (online != null) {
+            return online.getUniqueId();
+        }
+        Optional<AccountRecord> rec = service.findAccountByName(playerName);
+        return rec.map(AccountRecord::uuid).orElse(null);
+    }
+
+    @Override
     public boolean hasAccount(String playerName) {
-        return database.getUUID(playerName) != null;
+        if (!EconomyService.isValidAccountName(playerName)) {
+            return false;
+        }
+        try {
+            Player online = Bukkit.getPlayerExact(playerName);
+            if (online != null) {
+                return service.hasAccount(online.getUniqueId());
+            }
+            return service.findAccountByName(playerName).isPresent();
+        } catch (DatabaseException e) {
+            return false;
+        }
     }
 
     @Override
     public boolean hasAccount(OfflinePlayer player) {
-        if (player == null) return false;
-        return database.hasAccount(player.getUniqueId());
+        if (player == null) {
+            return false;
+        }
+        try {
+            return service.hasAccount(player.getUniqueId());
+        } catch (DatabaseException e) {
+            return false;
+        }
     }
 
     @Override
@@ -58,206 +97,405 @@ public class EconomyProvider extends AbstractEconomy {
     }
 
     @Override
-    public boolean has(String playerName, double amount) { return getBalance(playerName) >= amount; }
+    public boolean has(String playerName, double amount) {
+        if (!Double.isFinite(amount) || amount < 0.0 || !EconomyService.isValidAccountName(playerName)) {
+            return false;
+        }
+        long reqCents;
+        try {
+            reqCents = MoneyMath.toCents(amount);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        try {
+            UUID uuid = resolveExistingUuid(playerName);
+            if (uuid == null) {
+                return false;
+            }
+            if (reqCents == 0L) {
+                return service.hasAccount(uuid);
+            }
+            return service.getBalanceCents(uuid) >= reqCents;
+        } catch (DatabaseException e) {
+            return false;
+        }
+    }
+
     @Override
-    public boolean has(OfflinePlayer player, double amount) { return getBalance(player) >= amount; }
+    public boolean has(OfflinePlayer player, double amount) {
+        if (player == null || !Double.isFinite(amount) || amount < 0.0) {
+            return false;
+        }
+        long reqCents;
+        try {
+            reqCents = MoneyMath.toCents(amount);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        try {
+            UUID uuid = player.getUniqueId();
+            if (reqCents == 0L) {
+                return service.hasAccount(uuid);
+            }
+            return service.getBalanceCents(uuid) >= reqCents;
+        } catch (DatabaseException e) {
+            return false;
+        }
+    }
+
     @Override
-    public boolean has(String s, String s1, double v) { return has(s, v); }
+    public boolean has(String playerName, String worldName, double amount) {
+        return has(playerName, amount);
+    }
+
     @Override
-    public double getBalance(String s, String s1) { return getBalance(s); }
+    public boolean has(OfflinePlayer player, String worldName, double amount) {
+        return has(player, amount);
+    }
+
+    @Override
+    public double getBalance(String playerName, String world) {
+        return getBalance(playerName);
+    }
+
     @Override
     public double getBalance(String playerName) {
-        OfflinePlayer player = getRobustOfflinePlayer(playerName);
-        return getBalance(player);
+        if (!EconomyService.isValidAccountName(playerName)) {
+            return 0.0;
+        }
+        try {
+            UUID uuid = resolveExistingUuid(playerName);
+            if (uuid == null) {
+                return 0.0;
+            }
+            return MoneyMath.toDollars(service.getBalanceCents(uuid));
+        } catch (DatabaseException e) {
+            return 0.0;
+        }
     }
 
     @Override
     public double getBalance(OfflinePlayer player) {
-        if (!hasAccount(player)) {
+        if (player == null) {
             return 0.0;
         }
-        return database.getBalance(player.getUniqueId());
+        try {
+            return MoneyMath.toDollars(service.getBalanceCents(player.getUniqueId()));
+        } catch (DatabaseException e) {
+            return 0.0;
+        }
     }
 
     @Override
     public double getBalance(OfflinePlayer player, String world) {
-        if (!hasAccount(player)) {
-            return 0.0;
-        }
-        return database.getBalance(player.getUniqueId());
+        return getBalance(player);
     }
 
     @Override
-    public EconomyResponse withdrawPlayer(OfflinePlayer p, String w, double a) { return withdrawPlayer(p, a); }
+    public EconomyResponse withdrawPlayer(OfflinePlayer player, String worldName, double amount) {
+        return withdrawPlayer(player, amount);
+    }
+
     @Override
-    public EconomyResponse withdrawPlayer(String s, String s1, double v) { return withdrawPlayer(s, v); }
+    public EconomyResponse withdrawPlayer(String playerName, String worldName, double amount) {
+        return withdrawPlayer(playerName, amount);
+    }
+
     @Override
     public EconomyResponse withdrawPlayer(String playerName, double amount) {
-        OfflinePlayer player;
+        if (playerName == null || playerName.isBlank()) {
+            return failure("Player does not exist.");
+        }
+        if (playerName.length() > StorageProvider.MAX_ACCOUNT_NAME_LENGTH) {
+            return failure("Account name exceeds maximum length of " + StorageProvider.MAX_ACCOUNT_NAME_LENGTH + " characters.");
+        }
         try {
-            player = getRobustOfflinePlayer(playerName);
+            UUID uuid = resolveExistingUuid(playerName);
+            if (uuid == null) {
+                return failure("Account doesn't exist.");
+            }
+            return withdrawByUuid(uuid, amount);
         } catch (DatabaseException e) {
             return databaseErrorResponse(e);
         }
-        return withdrawPlayer(player, amount);
     }
 
     @Override
     public EconomyResponse withdrawPlayer(OfflinePlayer player, double amount) {
         if (player == null) {
-            return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Player does not exist.");
+            return failure("Player does not exist.");
         }
-        if (!isValidAmount(amount)) {
-            return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Cannot withdraw a non-finite amount.");
-        }
-        if (amount < 0) {
-            return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Cannot withdraw a negative amount.");
-        }
-
         try {
-            if (!hasAccount(player)) {
-                return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Account doesn't exist.");
-            }
-            // Atomic funds check + write: two concurrent withdrawals can never
-            // both pass and overdraw the account.
-            Double newBalance = database.tryWithdraw(player.getUniqueId(), amount);
-            if (newBalance == null) {
-                return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Insufficient funds.");
-            }
-            return new EconomyResponse(amount, newBalance, EconomyResponse.ResponseType.SUCCESS, null);
+            return withdrawByUuid(player.getUniqueId(), amount);
         } catch (DatabaseException e) {
             return databaseErrorResponse(e);
         }
     }
 
+    private EconomyResponse withdrawByUuid(UUID uuid, double amount) {
+        if (!Double.isFinite(amount)) {
+            return failure("Cannot withdraw a non-finite amount.");
+        }
+        if (amount < 0.0) {
+            return failure("Cannot withdraw a negative amount.");
+        }
+        long amountCents;
+        try {
+            amountCents = MoneyMath.toCents(amount);
+        } catch (IllegalArgumentException e) {
+            return failure("Withdrawal amount out of supported range.");
+        }
+        if (amountCents == 0L) {
+            if (!service.hasAccount(uuid)) {
+                return failure("Account doesn't exist.");
+            }
+            if (amount > 0.0) {
+                return failure("Withdrawal amount is below minimum precision (0.01).",
+                        MoneyMath.toDollars(service.getBalanceCents(uuid)));
+            }
+            return new EconomyResponse(0.0, MoneyMath.toDollars(service.getBalanceCents(uuid)),
+                    EconomyResponse.ResponseType.SUCCESS, null);
+        }
+
+        AuditSpec audit = new AuditSpec("VAULT_WITHDRAW", null, "Vault", null);
+        MutationResult res = service.tryWithdrawCents(uuid, amountCents, audit, true);
+        if (!res.success()) {
+            return failure(res.failureReason() != null ? res.failureReason() : "Insufficient funds.",
+                    MoneyMath.toDollars(res.balanceAfterCents()));
+        }
+        return new EconomyResponse(
+                MoneyMath.toDollars(amountCents),
+                MoneyMath.toDollars(res.balanceAfterCents()),
+                EconomyResponse.ResponseType.SUCCESS,
+                null
+        );
+    }
+
     @Override
-    public EconomyResponse depositPlayer(OfflinePlayer p, String w, double a) { return depositPlayer(p, a); }
+    public EconomyResponse depositPlayer(OfflinePlayer player, String worldName, double amount) {
+        return depositPlayer(player, amount);
+    }
+
     @Override
-    public EconomyResponse depositPlayer(String s, String s1, double v) { return depositPlayer(s, v); }
+    public EconomyResponse depositPlayer(String playerName, String worldName, double amount) {
+        return depositPlayer(playerName, amount);
+    }
+
     @Override
     public EconomyResponse depositPlayer(String playerName, double amount) {
-        OfflinePlayer player;
+        if (playerName == null || playerName.isBlank()) {
+            return failure("Player does not exist.");
+        }
+        if (playerName.length() > StorageProvider.MAX_ACCOUNT_NAME_LENGTH) {
+            return failure("Account name exceeds maximum length of " + StorageProvider.MAX_ACCOUNT_NAME_LENGTH + " characters.");
+        }
         try {
-            player = getRobustOfflinePlayer(playerName);
+            Player online = Bukkit.getPlayerExact(playerName);
+            if (online != null) {
+                return depositByUuid(online.getUniqueId(), online.getName(), true, amount);
+            }
+            Optional<AccountRecord> existing = service.findAccountByName(playerName);
+            if (existing.isPresent()) {
+                AccountRecord rec = existing.get();
+                return depositByUuid(rec.uuid(), rec.name(), rec.isPlayer(), amount);
+            }
+            OfflinePlayer cached = PlayerUtils.getCachedOfflinePlayer(playerName);
+            if (cached != null) {
+                String realName = cached.getName() != null ? cached.getName() : playerName;
+                return depositByUuid(cached.getUniqueId(), realName, true, amount);
+            }
+            UUID synthetic = EconomyService.nonPlayerUuid(playerName);
+            return depositByUuid(synthetic, playerName, false, amount);
         } catch (DatabaseException e) {
             return databaseErrorResponse(e);
         }
-        return depositPlayer(player, amount);
     }
 
     @Override
     public EconomyResponse depositPlayer(OfflinePlayer player, double amount) {
         if (player == null) {
-            return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Player does not exist.");
+            return failure("Player does not exist.");
         }
-        if (!isValidAmount(amount)) {
-            return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Cannot deposit a non-finite amount.");
-        }
-        if (amount < 0) {
-            return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Cannot deposit a negative amount.");
-        }
-
         try {
-            if (!hasAccount(player)) {
-                createPlayerAccount(player);
-            }
-            // Atomic increment: no read-modify-write race between concurrent deposits.
-            double newBalance = database.addToBalance(player.getUniqueId(), playerName(player), amount);
-            return new EconomyResponse(amount, newBalance, EconomyResponse.ResponseType.SUCCESS, null);
+            boolean isRealPlayer = player.isOnline() || player.hasPlayedBefore();
+            return depositByUuid(player.getUniqueId(), player.getName(), isRealPlayer, amount);
         } catch (DatabaseException e) {
             return databaseErrorResponse(e);
         }
     }
 
-    private static EconomyResponse databaseErrorResponse(DatabaseException e) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.FAILURE, "Database error: " + e.getMessage());
-    }
-
-    private static boolean isValidAmount(double amount) {
-        return !Double.isNaN(amount) && !Double.isInfinite(amount);
-    }
-
-    private static String playerName(OfflinePlayer player) {
-        // Return the raw name, including null (e.g. Towny town/nation
-        // accounts): the database layer preserves any stored name when the
-        // provided name is null, instead of overwriting it with "Unknown".
-        return player.getName();
-    }
-
-    /**
-     * Classifies a failed withdrawal for user-facing messaging: if the player
-     * can currently afford the amount, the failure must have been a database
-     * error rather than insufficient funds (e.g. a lost race).
-     */
-    public boolean failureWasDatabaseError(OfflinePlayer player, double amount) {
-        try {
-            return getBalance(player) >= amount;
-        } catch (DatabaseException e) {
-            return true;
+    private EconomyResponse depositByUuid(UUID uuid, String nameIfCreated, boolean isPlayerIfCreated, double amount) {
+        if (!Double.isFinite(amount)) {
+            return failure("Cannot deposit a non-finite amount.");
         }
+        if (amount < 0.0) {
+            return failure("Cannot deposit a negative amount.");
+        }
+        long amountCents;
+        try {
+            amountCents = MoneyMath.toCents(amount);
+        } catch (IllegalArgumentException e) {
+            return failure("Deposit amount out of supported range.");
+        }
+        if (amount > 0.0 && amountCents == 0L) {
+            return failure("Deposit amount is below minimum precision (0.01).",
+                    MoneyMath.toDollars(service.getBalanceCents(uuid)));
+        }
+
+        AuditSpec audit = amountCents > 0L ? new AuditSpec("VAULT_DEPOSIT", null, "Vault", null) : null;
+        MutationResult res = service.depositCents(uuid, nameIfCreated, isPlayerIfCreated, amountCents, audit, true);
+        if (!res.success()) {
+            return failure(res.failureReason() != null ? res.failureReason() : "Deposit failed.",
+                    MoneyMath.toDollars(res.balanceAfterCents()));
+        }
+        return new EconomyResponse(
+                MoneyMath.toDollars(amountCents),
+                MoneyMath.toDollars(res.balanceAfterCents()),
+                EconomyResponse.ResponseType.SUCCESS,
+                null
+        );
     }
 
     @Override
-    public boolean createPlayerAccount(String s, String s1) { return createPlayerAccount(s); }
+    public boolean createPlayerAccount(String playerName, String worldName) {
+        return createPlayerAccount(playerName);
+    }
+
     @Override
     public boolean createPlayerAccount(String playerName) {
-        OfflinePlayer player;
+        if (!EconomyService.isValidAccountName(playerName)) {
+            return false;
+        }
         try {
-            player = getRobustOfflinePlayer(playerName);
+            Player online = Bukkit.getPlayerExact(playerName);
+            if (online != null) {
+                return service.createAccountIfAbsent(online.getUniqueId(), online.getName(), true);
+            }
+            OfflinePlayer cached = PlayerUtils.getCachedOfflinePlayer(playerName);
+            if (cached != null) {
+                String realName = cached.getName() != null ? cached.getName() : playerName;
+                return service.createAccountIfAbsent(cached.getUniqueId(), realName, true);
+            }
+            return service.createNonPlayerAccount(playerName);
         } catch (DatabaseException e) {
             return false;
         }
-        return createPlayerAccount(player);
     }
 
     @Override
     public boolean createPlayerAccount(OfflinePlayer player) {
-        if (player == null) return false;
-        if (hasAccount(player)) return false;
-
+        if (player == null) {
+            return false;
+        }
         try {
-            database.createPlayerAccount(player);
-            return true;
+            boolean isRealPlayer = player.isOnline() || player.hasPlayedBefore();
+            return service.createAccountIfAbsent(player.getUniqueId(), player.getName(), isRealPlayer);
         } catch (DatabaseException e) {
             return false;
         }
     }
 
     @Override
-    public String getName() { return "DiamondEconomy"; }
-    @Override
-    public String currencyNamePlural() { return "⬧"; }
-    @Override
-    public String currencyNameSingular() { return "⬧"; }
-    @Override
-    public boolean isEnabled() { return true; }
-    @Override
-    public boolean hasBankSupport() { return false; }
-    @Override
-    public int fractionalDigits() { return 2; }
-
-    @Override
-    public String format(double amount) {
-        // Locale.ROOT: always produce '1.50', never '1,50' on e.g. German servers
-        return String.format(Locale.ROOT, "%.2f", amount);
+    public boolean createPlayerAccount(OfflinePlayer player, String worldName) {
+        return createPlayerAccount(player);
     }
 
     @Override
-    public EconomyResponse createBank(String n, String p) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public String getName() {
+        return "DiamondEconomy";
+    }
+
     @Override
-    public EconomyResponse deleteBank(String n) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public String currencyNamePlural() {
+        return configManager.current().currencySymbol();
+    }
+
     @Override
-    public EconomyResponse bankBalance(String n) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public String currencyNameSingular() {
+        return configManager.current().currencySymbol();
+    }
+
     @Override
-    public EconomyResponse bankHas(String n, double a) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public boolean isEnabled() {
+        return service.storage().isConnected();
+    }
+
     @Override
-    public EconomyResponse bankWithdraw(String n, double a) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public boolean hasBankSupport() {
+        return false;
+    }
+
     @Override
-    public EconomyResponse bankDeposit(String n, double a) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public int fractionalDigits() {
+        return 2;
+    }
+
     @Override
-    public EconomyResponse isBankOwner(String n, String p) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public String format(double amount) {
+        if (!Double.isFinite(amount)) {
+            return String.format(Locale.ROOT, "%.2f", 0.0);
+        }
+        try {
+            return MoneyMath.format(MoneyMath.toCents(amount));
+        } catch (IllegalArgumentException e) {
+            return String.format(Locale.ROOT, "%.2f", amount);
+        }
+    }
+
+    private static EconomyResponse failure(String message) {
+        return failure(message, 0.0);
+    }
+
+    private static EconomyResponse failure(String message, double currentBalance) {
+        return new EconomyResponse(0, currentBalance, EconomyResponse.ResponseType.FAILURE, message);
+    }
+
+    private static EconomyResponse databaseErrorResponse(DatabaseException e) {
+        return failure("Database error: " + e.getMessage());
+    }
+
     @Override
-    public EconomyResponse isBankMember(String n, String p) { return new EconomyResponse(0,0,EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");}
+    public EconomyResponse createBank(String n, String p) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
     @Override
-    public List<String> getBanks() { return Collections.emptyList(); }
+    public EconomyResponse deleteBank(String n) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
+    @Override
+    public EconomyResponse bankBalance(String n) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
+    @Override
+    public EconomyResponse bankHas(String n, double a) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
+    @Override
+    public EconomyResponse bankWithdraw(String n, double a) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
+    @Override
+    public EconomyResponse bankDeposit(String n, double a) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
+    @Override
+    public EconomyResponse isBankOwner(String n, String p) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
+    @Override
+    public EconomyResponse isBankMember(String n, String p) {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support is not enabled.");
+    }
+
+    @Override
+    public List<String> getBanks() {
+        return Collections.emptyList();
+    }
 }
